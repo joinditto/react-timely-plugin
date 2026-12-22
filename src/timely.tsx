@@ -1,233 +1,290 @@
-import React, { Fragment, useState } from 'react'
+import React, {
+  CSSProperties,
+  Fragment,
+  useCallback,
+  useEffect,
+  useRef,
+  useState
+} from 'react'
+import { createPortal } from 'react-dom'
 
+import { ReactComponent as CloseIcon } from './assets/close-icon.svg'
 import { ReactComponent as Loader } from './assets/loader.svg'
-import TimelyModal from './components/TimelyModal'
+import type { TimelyWidgetProps } from './types'
+import { buildBookingUrl } from './url'
 
-type Optional<T extends object> = {
-  [P in keyof T]?: T[P]
+/** How long to wait for the booking page's `ready` before offering to open it in a tab. */
+export const READY_TIMEOUT_MS = 10000
+
+const DEFAULT_TITLE = 'Book a call with Ditto'
+
+type Status = 'loading' | 'slow' | 'ready'
+
+interface OpenWidget {
+  options: TimelyWidgetProps
+  src: string
+  origin: string
 }
 
-export type Embed = Optional<{
-  embed_domain: string
-  embed_path: string
-  embed_type: 'popup' | 'inline'
-}>
+// The mounted TimelyProvider's handlers; null when none is mounted.
+let openHandler: ((options: TimelyWidgetProps) => void) | null = null
+let closeHandler: (() => void) | null = null
 
-export type Prefill = Optional<{
-  name: string
-  email: string
-  phone: string
-  product: string
-  query: string
-  date: Date
-}>
-
-export type Utm = Optional<{
-  utm_campaign: string
-  utm_source: string
-  utm_medium: string
-  utm_content: string
-  utm_term: string
-  ref: string
-  referral_url: string
-  referral_code: string
-  gclid: string
-  gbraid: string
-  wbraid: string
-  dclid: string
-  msclkid: string
-  fbclid: string
-  ttclid: string
-  li_fat_id: string
-  ScCid: string
-  [key: string]: string
-}>
-
-export type IframeTitle = string
-
-interface TimelyWidgetProps {
-  url: string
-  prefill?: Prefill
-  utm?: Utm
-  iframeTitle?: IframeTitle
-  embed?: Embed
+// The booking page draws its own window and backdrop, and lays them out by the iframe's width, so
+// the iframe covers the whole viewport and stays see-through.
+const rootStyle: CSSProperties = {
+  position: 'fixed',
+  inset: 0,
+  zIndex: 2147483000
 }
 
-interface TimelyWidgetState {
-  isOpen: boolean
-  content: JSX.Element | null
+const iframeStyle: CSSProperties = {
+  position: 'absolute',
+  inset: 0,
+  width: '100%',
+  height: '100%',
+  border: 0,
+  background: 'transparent',
+  // A host page in another color scheme would otherwise paint the iframe opaque.
+  colorScheme: 'normal'
 }
 
-class TimelyWidget extends React.Component<any, TimelyWidgetState> {
-  static singletonRef: any
+const overlayStyle: CSSProperties = {
+  position: 'absolute',
+  inset: 0,
+  zIndex: 1,
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'center',
+  justifyContent: 'center',
+  gap: 16,
+  backgroundColor: 'rgba(31, 31, 31, 0.4)',
+  fontFamily:
+    '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif'
+}
 
-  constructor(props: any) {
-    super(props)
+const closeButtonStyle: CSSProperties = {
+  position: 'absolute',
+  top: 16,
+  right: 16,
+  width: 44,
+  height: 44,
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  padding: 0,
+  border: 0,
+  borderRadius: '50%',
+  background: 'rgba(0, 0, 0, 0.35)',
+  cursor: 'pointer'
+}
 
-    this.state = {
-      isOpen: false,
-      content: null
+const slowCardStyle: CSSProperties = {
+  maxWidth: 320,
+  margin: '0 16px',
+  padding: '16px 20px',
+  borderRadius: 12,
+  background: '#fff',
+  color: '#1f1f1f',
+  fontSize: 15,
+  lineHeight: 1.4,
+  textAlign: 'center'
+}
+
+const linkStyle: CSSProperties = {
+  display: 'inline-block',
+  marginTop: 8,
+  color: '#1765c1',
+  fontWeight: 600
+}
+
+const TimelyWidget: React.FC = () => {
+  const [widget, setWidget] = useState<OpenWidget | null>(null)
+  const [status, setStatus] = useState<Status>('loading')
+  const iframeRef = useRef<HTMLIFrameElement>(null)
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
+  // Read synchronously, so a second tap before the next render still finds the window open.
+  const widgetRef = useRef<OpenWidget | null>(null)
+  const openerRef = useRef<Element | null>(null)
+
+  const close = useCallback(() => {
+    const current = widgetRef.current
+    if (!current) return
+    widgetRef.current = null
+    setWidget(null)
+    const opener = openerRef.current
+    openerRef.current = null
+    if (opener instanceof HTMLElement && opener.isConnected) opener.focus()
+    current.options.onClose?.()
+  }, [])
+
+  const open = useCallback((options: TimelyWidgetProps) => {
+    if (widgetRef.current) return
+    const url = buildBookingUrl(options, window.location)
+    const next = { options, src: url.toString(), origin: url.origin }
+    widgetRef.current = next
+    openerRef.current = document.activeElement
+    setStatus('loading')
+    setWidget(next)
+  }, [])
+
+  useEffect(() => {
+    openHandler = open
+    closeHandler = close
+    return () => {
+      if (openHandler === open) openHandler = null
+      if (closeHandler === close) closeHandler = null
     }
+  }, [open, close])
 
-    TimelyWidget.singletonRef = this
-  }
+  // While open: hold the page still and listen to the booking page.
+  useEffect(() => {
+    if (!widget) return undefined
+    const { body } = document
+    const previousOverflow = body.style.overflow
+    body.style.overflow = 'hidden'
 
-  /**
-   *
-   * @param event
-   */
-  handleMessage = (event: any) => {
-    const { data } = event
-    if (data.from === 'timely') {
-      if (data.action === 'confirm-close') {
-        this.setState({ isOpen: false })
-      }
+    const onMessage = (event: MessageEvent) => {
+      // Only our own iframe, on the booking page's origin: any other page or frame can post here.
+      if (event.source !== iframeRef.current?.contentWindow) return
+      if (event.origin !== widget.origin) return
+      const { data } = event
+      if (!data || typeof data !== 'object' || data.from !== 'timely') return
+      if (data.action === 'ready') setStatus('ready')
+      else if (data.action === 'confirm-close') close()
     }
-  }
+    window.addEventListener('message', onMessage)
 
-  // we have to handle close confirmations from the iframe loaded listening for such a message
-  componentDidMount(): void {
-    window.addEventListener('message', this.handleMessage, false)
-  }
-
-  // free up the event listeners on unmount
-  componentWillUnmount(): void {
-    window.removeEventListener('message', this.handleMessage)
-  }
-
-  show = (props: TimelyWidgetProps) => {
-    this.setState({
-      isOpen: true,
-      content: <TimelyIframe {...props} />
-    })
-  }
-
-  close = () => {
-    this.setState({ isOpen: false })
-    if (window && window.document) {
-      const timelyIframe: HTMLIFrameElement | null =
-        window?.document?.getElementById('timely-iframe') as HTMLIFrameElement
-
-      if (timelyIframe) {
-        timelyIframe.contentWindow?.postMessage(
-          { from: 'react-timely', action: 'close' },
-          '*'
-        )
-      }
+    return () => {
+      window.removeEventListener('message', onMessage)
+      body.style.overflow = previousOverflow
     }
-  }
+  }, [widget, close])
 
-  render() {
-    const { isOpen } = this.state
+  useEffect(() => {
+    if (widget) closeButtonRef.current?.focus()
+  }, [widget])
 
-    return (
-      <TimelyModal isOpen={isOpen} onClose={this.close}>
-        <Fragment>{this.state.content}</Fragment>
-      </TimelyModal>
-    )
-  }
+  // Until the booking page is ready, the close button and Escape are ours, and a page that never
+  // says ready (blocked, offline, broken) gets a way out after READY_TIMEOUT_MS.
+  useEffect(() => {
+    if (!widget || status === 'ready') return undefined
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    const timer =
+      status === 'loading'
+        ? window.setTimeout(() => setStatus('slow'), READY_TIMEOUT_MS)
+        : undefined
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      window.clearTimeout(timer)
+    }
+  }, [widget, status, close])
+
+  // From here the booking page handles closing itself, including asking before it loses details.
+  useEffect(() => {
+    if (widget && status === 'ready') iframeRef.current?.focus()
+  }, [widget, status])
+
+  if (!widget) return null
+  const isReady = status === 'ready'
+  const title = widget.options.iframeTitle ?? DEFAULT_TITLE
+
+  return createPortal(
+    <div style={rootStyle} data-testid='timely-root'>
+      {!isReady && (
+        <div
+          style={overlayStyle}
+          role='dialog'
+          aria-modal='true'
+          aria-label={title}
+        >
+          <button
+            ref={closeButtonRef}
+            type='button'
+            aria-label='Close'
+            onClick={close}
+            style={closeButtonStyle}
+          >
+            <CloseIcon width={18} height={18} aria-hidden='true' />
+          </button>
+          <Loader
+            width={75}
+            height={57}
+            role='img'
+            aria-label='Loading'
+            style={{ width: 75, height: 57 }}
+          />
+          {status === 'slow' && (
+            <div style={slowCardStyle} role='alert'>
+              This is taking longer than usual.
+              <br />
+              <a
+                href={widget.src}
+                target='_blank'
+                rel='noopener'
+                // Opened here: closing removes the link, and a removed link isn't followed.
+                onClick={(event) => {
+                  event.preventDefault()
+                  window.open(widget.src, '_blank', 'noopener')
+                  close()
+                }}
+                style={linkStyle}
+              >
+                Open in a new tab
+              </a>
+            </div>
+          )}
+        </div>
+      )}
+      <iframe
+        ref={iframeRef}
+        id='timely-iframe'
+        src={widget.src}
+        title={title}
+        // Not visibility: hidden, so the page can already put focus in its window while it loads.
+        style={{
+          ...iframeStyle,
+          opacity: isReady ? 1 : 0,
+          pointerEvents: isReady ? 'auto' : 'none'
+        }}
+        tabIndex={isReady ? 0 : -1}
+      />
+    </div>,
+    document.body
+  )
 }
 
 type TimelyProviderProps = {
   children?: React.ReactNode
 }
 
-const TimelyProvider: React.FC<TimelyProviderProps> = ({ children }) => {
-  return (
-    <Fragment>
-      {children}
-      <TimelyWidget />
-    </Fragment>
-  )
-}
+/** Mount once near the app's root; openPopupWidget draws the booking window through it. */
+export const TimelyProvider: React.FC<TimelyProviderProps> = ({ children }) => (
+  <Fragment>
+    {children}
+    <TimelyWidget />
+  </Fragment>
+)
 
-export { TimelyProvider }
-
-export const TimelyIframe: React.FC<TimelyWidgetProps> = ({
-  url,
-  utm,
-  embed,
-  iframeTitle
-}) => {
-  const [loading, showLoader] = useState<boolean>(true)
-
-  const formUrl = () => {
-    const queryStringIndex = url.indexOf('?')
-    const hasQueryString = queryStringIndex > -1
-    const queryString = hasQueryString ? url.slice(queryStringIndex + 1) : null
-    const baseUrl = hasQueryString ? url.slice(0, queryStringIndex) : url
-
-    const updatedQueryString = [
-      queryString,
-      utm
-        ? Object.keys(utm)
-            .map((utmParam) => `${utmParam}=${utm[utmParam as keyof Utm]}`)
-            .join('&')
-        : null,
-      embed
-        ? Object.keys(embed)
-            .map(
-              (embedProp) => `${embedProp}=${embed[embedProp as keyof Embed]}`
-            )
-            .join('&')
-        : null
-    ]
-      .filter((item) => item !== null)
-      .join('&')
-
-    return `${baseUrl}?${updatedQueryString}`
+/** Opens the booking window. Does nothing if one is already open. */
+export const openPopupWidget = (options: TimelyWidgetProps): void => {
+  if (typeof window === 'undefined') return
+  if (openHandler) {
+    openHandler(options)
+    return
   }
-
-  const finalUrl = formUrl()
-
-  return (
-    <div
-      style={{
-        width: '100%',
-        height: '100%',
-        display: 'flex',
-        flexDirection: 'column',
-        justifyContent: 'center',
-        alignItems: 'center'
-      }}
-    >
-      {loading && (
-        <div
-          style={{
-            position: 'absolute',
-            width: '100%',
-            height: '100%',
-            display: 'flex',
-            flexDirection: 'column',
-            justifyContent: 'center',
-            alignItems: 'center',
-            zIndex: -1
-          }}
-        >
-          <Loader
-            style={{
-              width: 75,
-              height: 57
-            }}
-          />
-        </div>
-      )}
-      <iframe
-        id='timely-iframe'
-        src={finalUrl}
-        frameBorder={0}
-        width='100%'
-        height='100%'
-        title={iframeTitle ?? 'Ditto Timely'}
-        onLoad={() => showLoader(false)}
-        // eslint-disable-next-line react/no-unknown-property
-        allowTransparency={true}
-        style={{ visibility: loading ? 'hidden' : 'visible' }}
-      />
-    </div>
+  // No TimelyProvider to draw the window in; the booking page also works in a tab of its own.
+  window.open(
+    buildBookingUrl(options, window.location).toString(),
+    '_blank',
+    'noopener'
   )
 }
 
-export const openPopupWidget = (options: TimelyWidgetProps) => {
-  TimelyWidget.singletonRef.show(options)
+/** Closes the booking window, if one is open. */
+export const closePopupWidget = (): void => {
+  closeHandler?.()
 }
